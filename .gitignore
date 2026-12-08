@@ -427,9 +427,12 @@ FodyWeavers.xsd
 *.msix
 *.msm
 *.msp
+<<<<<<< HEAD
 
 
 # Archivos comprimidos
 *.zip
 # Archivos locales de BD de cada desarrollador (usuarios copiados de Azure, etc.)
 Database/Local/
+=======
+>>>>>>> cd4c557f2bfc3c53b0de085d80fca5349a4598ca
