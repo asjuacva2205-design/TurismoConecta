@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <base href="/" />
+    <ResourcePreloader />
+    <link rel="stylesheet" href="@Assets["lib/bootstrap/dist/css/bootstrap.min.css"]" />
+    <link rel="stylesheet" href="@Assets["app.css"]" />
+    <link rel="stylesheet" href="css/visibilidad.css" />
+    <link rel="stylesheet" href="@Assets["TurismoConecta.web.styles.css"]" />
+    <ImportMap />
+    <link rel="icon" type="image/png" href="favicon.png" />
+    <HeadOutlet />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous">
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    
+
+    <link rel="stylesheet" type="text/css" href="https://unpkg.com/@@phosphor-icons/web@2.1.1/src/bold/style.css" />
+    <link rel="stylesheet" type="text/css" href="https://unpkg.com/@@phosphor-icons/web@2.1.1/src/regular/style.css" />
+    <link rel="stylesheet" type="text/css" href="https://unpkg.com/@@phosphor-icons/web@2.1.1/src/fill/style.css" />
+
+
+
+
+</head>
+
+<body>
+    <Routes />
+    <script src="@Assets["_framework/blazor.web.js"]"></script>
+
+    <script>
+    window.clickElementById = function(id) {
+        document.getElementById(id).click();
+    }
+
+    window.guardarToken = function(token) {
+        localStorage.setItem("authToken", token);
+    }
+
+    window.obtenerToken = function() {
+        return localStorage.getItem("authToken");
+    }
+
+    window.borrarToken = function() {
+        localStorage.removeItem("authToken");
+    }
+</script>
+
+
+    <!-- Leaflet CSS y JS para el mapa interactivo -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="anonymous" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin="anonymous"></script>
+    <script src="js/mapa-colombia.js"></script>
+    <script src="js/scroll-animaciones.js"></script>
+    <script src="js/mapa-revision.js"></script>
+    <script src="js/mapa-viaje.js"></script>
+    <script src="js/rail-maravillas.js"></script>
+    <script src="js/archivos.js"></script>
+    <script src="js/navegacion.js"></script>
+    <script src="js/asistente-voz-gps.js"></script>
+
+</body>
+
+</html>

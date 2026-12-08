@@ -1,0 +1,565 @@
+@* Mapa de viaje del itinerario: pines numerados por parada, línea de la ruta (estimada, en línea recta),
+   capa "Dónde dormir / comer", salir con Google Maps o Waze y "Estoy aquí".
+   Lo usan Crear itinerario (vista previa compacta), el detalle y el itinerario compartido. *@
+@implements IAsyncDisposable
+@inject IJSRuntime JS
+@inject NegocioApiService NegocioService
+@inject RecomendacionApiService RecoService
+@inject AsistenteApiService Asistente
+@inject CondorGuiaStateService GuiaState
+@inject NavigationManager Nav
+@inject ApiConfig Api
+
+<section class="mapa-viaje @(Compacto ? "compacto" : "")" aria-label="Mapa de la ruta">
+
+    @if (!Compacto && ConUbicacion.Any())
+    {
+        <div class="mapa-resumen">
+            <span><strong>@Paradas.Count</strong> parada@(Paradas.Count != 1 ? "s" : "")</span>
+            @if (KmTotal > 0)
+            {
+                <span>· <strong>~@KmTotal km</strong></span>
+                <span>· <strong>@Duracion(MinutosTotal)</strong> de carretera</span>
+            }
+        </div>
+    }
+
+    <div id="@idMapa" class="mapa-viaje-lienzo"></div>
+
+    @if (ConUbicacion.Count > 1)
+    {
+        <p class="mapa-fuente">
+            @if (trazado?.EsCarreteraReal == true)
+            {
+                <i class="ph-fill ph-road-horizon" aria-hidden="true"></i> <span>Ruta real por carretera</span>
+            }
+            else
+            {
+                <i class="ph ph-ruler" aria-hidden="true"></i> <span>Ruta aproximada en línea recta · distancias estimadas</span>
+            }
+        </p>
+    }
+
+    @if (!ConUbicacion.Any())
+    {
+        <p class="mapa-aviso"><i class="ph ph-map-trifold" aria-hidden="true"></i> Agrega paradas para ver tu ruta en el mapa.</p>
+    }
+    else
+    {
+        @if (SinUbicacion.Any())
+        {
+            <p class="mapa-aviso">
+                <i class="ph ph-info" aria-hidden="true"></i>
+                Sin ubicación registrada, no aparecen en el mapa: @string.Join(", ", SinUbicacion.Select(p => p.Nombre))
+            </p>
+        }
+
+        @* ===== Salir a la carretera ===== *@
+        <div class="mapa-acciones">
+            <a href="@UrlGoogleMaps" target="_blank" rel="noopener" class="mapa-btn">
+                <i class="ph-fill ph-google-logo" aria-hidden="true"></i> Abrir ruta en Google Maps
+            </a>
+            @if (SiguienteParada is ParadaMapa siguiente)
+            {
+                <a href="@UrlWaze(siguiente)" target="_blank" rel="noopener" class="mapa-btn">
+                    <i class="ph-fill ph-navigation-arrow" aria-hidden="true"></i> Ir con Waze a @siguiente.Nombre
+                </a>
+            }
+            <button type="button" class="mapa-btn mapa-btn-claro" disabled="@buscandoUbicacion" @onclick="EstoyAquiAsync">
+                <i class="ph-fill ph-crosshair" aria-hidden="true"></i>
+                @(buscandoUbicacion ? "Buscando…" : "Estoy aquí")
+            </button>
+            @if (!Compacto)
+            {
+                <button type="button" class="mapa-btn @(gpsEnVivo ? "mapa-btn-activo" : "mapa-btn-claro")" @onclick="AlternarGpsEnVivoAsync">
+                    <i class="ph-fill @(gpsEnVivo ? "ph-broadcast" : "ph-navigation-arrow")" aria-hidden="true"></i>
+                    @(gpsEnVivo ? "Detener GPS en ruta" : "Activar guía GPS")
+                </button>
+                <button type="button" class="mapa-btn @(simulando ? "mapa-btn-activo" : "mapa-btn-claro")" @onclick="AlternarSimulacionAsync">
+                    <i class="ph-fill ph-play-circle" aria-hidden="true"></i>
+                    @(simulando ? "Detener simulación" : "Simular recorrido")
+                </button>
+            }
+        </div>
+
+        @if (guiaActual?.MunicipioPrincipal is MunicipioCercanoGuiaClient mun)
+        {
+            <div class="mapa-guia-card @(guiaActual.AlertaProximidad500m ? "alerta-500m" : "")" role="status">
+                <div class="mapa-guia-cabecera">
+                    <span class="mapa-guia-badge">
+                        <i class="ph-fill ph-compass"></i>
+                        @(guiaActual.AlertaProximidad500m ? "¡Próxima parada muy cerca!" : "Cóndor Guía en ruta")
+                    </span>
+                    <span class="mapa-guia-dist">@FormatearDistancia(mun.DistanciaMetros) · @mun.LadoRelativo</span>
+                </div>
+                <p class="mapa-guia-texto">@mun.MensajeVoz</p>
+                <div class="mapa-guia-pie">
+                    @if (mun.SitiosDestacados.Count > 0)
+                    {
+                        <span class="mapa-guia-sitios">Lugares: @string.Join(", ", mun.SitiosDestacados.Take(3))</span>
+                    }
+                    <a href="@mun.UrlLugares" class="mapa-guia-link">
+                        Ver lugares turísticos de @mun.Nombre →
+                    </a>
+                </div>
+            </div>
+        }
+
+        @if (mensajeUbicacion is not null)
+        {
+            <p class="mapa-aviso @(ubicacionConError ? "error" : "")" role="status">
+                <i class="@(ubicacionConError ? "ph ph-warning-circle" : "ph-fill ph-person-simple-walk")" aria-hidden="true"></i>
+                @mensajeUbicacion
+            </p>
+        }
+
+        @* ===== Capa de negocios ===== *@
+        @if (!Compacto && categorias.Any())
+        {
+            <div class="mapa-capas" role="group" aria-label="Mostrar en el mapa">
+                <span class="mapa-capas-titulo">Mostrar en el mapa:</span>
+                @foreach (var c in categorias)
+                {
+                    var activa = categoriasActivas.Contains(c.IdCategoria);
+                    <button type="button" class="mapa-capa @(activa ? "activa" : "")"
+                            aria-pressed="@(activa ? "true" : "false")"
+                            @onclick="() => AlternarCategoriaAsync(c.IdCategoria)">
+                        <i class="@(EsClasePhosphor(c.Icono) ? c.Icono : "ph ph-storefront")" aria-hidden="true"></i>
+                        @c.Nombre <span class="mapa-capa-total">@c.Total</span>
+                    </button>
+                }
+            </div>
+        }
+    }
+</section>
+
+@code {
+    /// <summary>Paradas en el orden de la ruta. Las que no tienen ubicación se avisan pero no se dibujan.</summary>
+    [Parameter, EditorRequired] public IReadOnlyList<ParadaMapa> Paradas { get; set; } = Array.Empty<ParadaMapa>();
+
+    /// <summary>Vista previa (Crear itinerario): mapa más bajo, sin resumen ni capa de negocios.</summary>
+    [Parameter] public bool Compacto { get; set; }
+
+    /// <summary>
+    /// "Estoy aquí" encontró la ubicación. Crear itinerario lo usa para reordenar la ruta desde ahí;
+    /// en un itinerario ya guardado no se pasa y el botón solo marca dónde estás.
+    /// </summary>
+    [Parameter] public EventCallback<(double Lat, double Lng)> AlUbicarme { get; set; }
+
+    /// <summary>Alertas municipales: IdMunicipio → título del aviso (lo llena AvisosRuta). El pin lleva un "!".</summary>
+    [Parameter] public IReadOnlyDictionary<int, string>? Avisos { get; set; }
+
+    /// <summary>Id del itinerario actual para el seguimiento GPS y avisos de proximidad.</summary>
+    [Parameter] public int? IdItinerario { get; set; }
+
+    /// <summary>Punto de partida externo (por ejemplo, desde CrearItinerario al pulsar "Estoy aquí").</summary>
+    [Parameter] public (double Lat, double Lng)? PuntoPartida { get; set; }
+
+    private readonly string idMapa = $"mapa-viaje-{Guid.NewGuid():N}";
+    private string? firmaDibujada;
+    private string? firmaNegocios;
+    private bool jsListo;
+
+    private List<NegocioMapaDto> negocios = new();
+    private List<(int IdCategoria, string Nombre, string? Icono, int Total)> categorias = new();
+    private HashSet<int> categoriasActivas = new();
+
+    private bool buscandoUbicacion;
+    private bool gpsEnVivo;
+    private bool simulando;
+    private bool acoplarDesdeMiUbicacion;
+    private string? mensajeUbicacion;
+    private bool ubicacionConError;
+    private (double Lat, double Lng)? miUbicacion;
+    private List<ParadaMapa> paradasAcopladas = new();
+    private GuiaEnRutaResponseClient? guiaActual;
+    private int? ultimoMunicipioAnunciado;
+    private readonly HashSet<int> municipiosNotificados500m = new();
+    private DotNetObjectReference<MapaViaje>? _selfRef;
+    private DateTime _ultimaConsultaGuia = DateTime.MinValue;
+
+    // Ruta por carretera (OpenRouteService / OSRM) o estimación; la pide el propio mapa al cambiar las paradas
+    private RutaEstimadaDto? trazado;
+    private string? firmaTrazado;
+
+    private IReadOnlyList<ParadaMapa> ParadasActivas =>
+        acoplarDesdeMiUbicacion && paradasAcopladas.Count > 0 ? paradasAcopladas : Paradas;
+
+    private List<ParadaMapa> ConUbicacion => ParadasActivas.Where(p => p.TieneUbicacion).ToList();
+    private List<ParadaMapa> SinUbicacion => ParadasActivas.Where(p => !p.TieneUbicacion).ToList();
+
+    // Con carretera real se muestran sus km y minutos; si no, los que trae la página
+    private bool HayCarreteraReal => trazado?.EsCarreteraReal == true;
+    private int KmTotal => HayCarreteraReal ? trazado!.KmTotal : ParadasActivas.Sum(p => p.KmDesdeAnterior ?? 0);
+    private int MinutosTotal => HayCarreteraReal ? trazado!.MinutosTotal : ParadasActivas.Sum(p => p.MinutosDesdeAnterior ?? 0);
+
+    private (int? Km, int? Minutos, string? DesdeNombre) TramoDe(ParadaMapa p)
+    {
+        var real = HayCarreteraReal ? trazado!.Tramos.FirstOrDefault(t => t.IdMunicipio == p.IdMunicipio) : null;
+        return real is not null
+            ? (real.KmDesdeAnterior, real.MinutosDesdeAnterior, real.DesdeNombre)
+            : (p.KmDesdeAnterior, p.MinutosDesdeAnterior, null);
+    }
+
+    // Waze solo acepta un destino: la parada más cercana si ya sabemos dónde está, si no la primera
+    private ParadaMapa? SiguienteParada => miUbicacion is (double lat, double lng)
+        ? ConUbicacion.MinBy(p => DistanciaKm(lat, lng, p.Latitud!.Value, p.Longitud!.Value))
+        : ConUbicacion.FirstOrDefault();
+
+    /// <summary>Google Maps arma la ruta completa desde tu ubicación actual (si está activa) hasta la última parada.</summary>
+    private string UrlGoogleMaps
+    {
+        get
+        {
+            var puntos = ConUbicacion.Select(Coordenadas).ToList();
+            if (puntos.Count == 0) return "#";
+
+            var url = $"https://www.google.com/maps/dir/?api=1&travelmode=driving&destination={puntos[^1]}";
+            if (miUbicacion is (double uLat, double uLng))
+            {
+                var origen = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{uLat:0.######},{uLng:0.######}");
+                url += $"&origin={origen}";
+            }
+            var intermedias = puntos.Take(puntos.Count - 1).Take(9).ToList();
+            return intermedias.Any() ? $"{url}&waypoints={Uri.EscapeDataString(string.Join("|", intermedias))}" : url;
+        }
+    }
+
+    private static string UrlWaze(ParadaMapa p) => $"https://waze.com/ul?ll={Coordenadas(p)}&navigate=yes";
+
+    private static string Coordenadas(ParadaMapa p) =>
+        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{p.Latitud:0.######},{p.Longitud:0.######}");
+
+    protected override async Task OnParametersSetAsync()
+    {
+        // El dibujo por carretera se pide solo si cambian las paradas, su orden o el punto de partida
+        var origenActual = PuntoPartida ?? (acoplarDesdeMiUbicacion ? miUbicacion : null);
+        var firmaRuta = string.Join(",", Paradas.Where(p => p.TieneUbicacion).Select(p => p.IdMunicipio))
+                        + $"|origen:{origenActual?.Lat:0.####},{origenActual?.Lng:0.####}";
+        if (firmaRuta != firmaTrazado)
+        {
+            if (PuntoPartida is not null) miUbicacion = PuntoPartida;
+            if (!acoplarDesdeMiUbicacion) paradasAcopladas.Clear();
+            firmaTrazado = firmaRuta;
+            trazado = ConUbicacion.Count > 1 || (origenActual is not null && ConUbicacion.Count >= 1)
+                ? await RecoService.EstimarRutaAsync(ConUbicacion.Select(p => p.IdMunicipio), optimizar: false, desde: origenActual)
+                : null;
+        }
+
+
+        // La capa de negocios solo se vuelve a pedir si cambian los municipios de la ruta
+        var firma = string.Join(",", Paradas.Select(p => p.IdMunicipio).Distinct().OrderBy(id => id));
+        if (Compacto || firma == firmaNegocios) return;
+        firmaNegocios = firma;
+
+        negocios = await NegocioService.ListarEnRutaAsync(Paradas.Select(p => p.IdMunicipio).Distinct());
+        categorias = negocios
+            .GroupBy(n => n.IdCategoria)
+            .Select(g => (g.Key, g.First().Categoria, g.First().IconoCategoria, g.Count()))
+            .OrderBy(c => c.Item2)
+            .ToList();
+
+        // Las categorías que ya no tienen negocios en la ruta dejan de estar activas
+        categoriasActivas.RemoveWhere(id => categorias.All(c => c.IdCategoria != id));
+        if (jsListo) await PintarNegociosAsync();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        // Se redibuja solo si cambió algo de la ruta (orden, paradas, origen GPS o tramos)
+        var firma = string.Join("|", ParadasActivas.Select(p => $"{p.IdMunicipio}:{p.Latitud}:{p.Longitud}:{p.KmDesdeAnterior}"))
+            + $"|real:{HayCarreteraReal}:{trazado?.KmTotal}:{acoplarDesdeMiUbicacion}:{miUbicacion?.Lat:0.###},{miUbicacion?.Lng:0.###}"
+            + $"|avisos:{(Avisos is null ? "" : string.Join(",", Avisos.Keys.OrderBy(k => k)))}";
+
+        if (firma == firmaDibujada && !firstRender) return;
+        firmaDibujada = firma;
+
+        try
+        {
+            // Con OpenRouteService / OSRM se dibuja la carretera real; sin ella JS traza la línea recta punteada
+            var geometria = HayCarreteraReal && trazado!.Geometria.Count > 1 ? trazado.Geometria : null;
+            await JS.InvokeVoidAsync("mapaViaje.dibujar", idMapa, DatosParaJs(), geometria);
+            jsListo = true;
+            if (firstRender) await PintarNegociosAsync();
+        }
+        catch (JSException)
+        {
+            // Leaflet no cargó (sin internet): la página sigue funcionando sin mapa
+        }
+    }
+
+    private object[] DatosParaJs()
+    {
+        var conUbicacion = ConUbicacion;
+        return conUbicacion.Select((p, i) =>
+        {
+            var tramo = TramoDe(p);
+            var km = (acoplarDesdeMiUbicacion || i > 0) ? tramo.Km : null;
+            var min = (acoplarDesdeMiUbicacion || i > 0) ? tramo.Minutos : null;
+            var desde = tramo.DesdeNombre ?? (i == 0 ? null : conUbicacion[i - 1].Nombre);
+
+            return (object)new
+            {
+                numero = i + 1,
+                dia = p.Dia,
+                idMunicipio = p.IdMunicipio,
+                nombre = p.Nombre,
+                lat = p.Latitud,
+                lng = p.Longitud,
+                imagenUrl = Api.ImagenMunicipio(p.Nombre, p.ImagenUrl),
+                kmDesdeAnterior = km,
+                duracion = Duracion(min ?? 0),
+                desdeNombre = desde,
+                aviso = Avisos is not null && Avisos.TryGetValue(p.IdMunicipio, out var aviso) ? aviso : null
+            };
+        }).ToArray();
+    }
+
+    private async Task AlternarCategoriaAsync(int idCategoria)
+    {
+        if (!categoriasActivas.Remove(idCategoria)) categoriasActivas.Add(idCategoria);
+        await PintarNegociosAsync();
+    }
+
+    private async Task PintarNegociosAsync()
+    {
+        var visibles = negocios
+            .Where(n => categoriasActivas.Contains(n.IdCategoria))
+            .Select(n => new
+            {
+                idMunicipio = n.IdMunicipio,
+                nombre = n.Nombre,
+                categoria = n.Categoria,
+                iconoCategoria = n.IconoCategoria,
+                nombreMunicipio = n.NombreMunicipio,
+                lat = n.Latitud,
+                lng = n.Longitud
+            })
+            .ToArray();
+
+        try { await JS.InvokeVoidAsync("mapaViaje.negocios", idMapa, visibles); }
+        catch (JSException) { }
+    }
+
+    private sealed record ResultadoUbicacion(double? Lat, double? Lng, string? Error);
+
+    private async Task EstoyAquiAsync()
+    {
+        buscandoUbicacion = true;
+        mensajeUbicacion = null;
+
+        try
+        {
+            var r = await JS.InvokeAsync<ResultadoUbicacion>("mapaViaje.miUbicacion", idMapa);
+
+            if (r.Error is not null || r.Lat is not double lat || r.Lng is not double lng)
+            {
+                ubicacionConError = true;
+                mensajeUbicacion = r.Error ?? "No pudimos obtener tu ubicación.";
+                return;
+            }
+
+            // No se guarda en ningún lado: solo sirve para esta pantalla
+            miUbicacion = (lat, lng);
+            ubicacionConError = false;
+
+            var cercana = SiguienteParada!;
+            var km = DistanciaKm(lat, lng, cercana.Latitud!.Value, cercana.Longitud!.Value);
+            mensajeUbicacion = km < 2
+                ? $"¡Estás en {cercana.Nombre}!"
+                : $"Estás a ~{Math.Round(km)} km en línea recta de {cercana.Nombre}, la parada más cercana.";
+
+            if (AlUbicarme.HasDelegate)
+            {
+                mensajeUbicacion += " Reordenamos la ruta para empezar desde donde estás.";
+                await AlUbicarme.InvokeAsync((lat, lng));
+            }
+            else
+            {
+                await AcoplarRutaDesdeUbicacionAsync(lat, lng);
+                await ProcesarPosicionGuiaAsync(lat, lng, null);
+            }
+        }
+        catch (JSException)
+        {
+            ubicacionConError = true;
+            mensajeUbicacion = "No pudimos obtener tu ubicación.";
+        }
+        finally
+        {
+            buscandoUbicacion = false;
+        }
+    }
+
+    private async Task AcoplarRutaDesdeUbicacionAsync(double lat, double lng)
+    {
+        var conUbic = Paradas.Where(p => p.TieneUbicacion).ToList();
+        if (conUbic.Count == 0) return;
+
+        var optimizada = await RecoService.EstimarRutaAsync(
+            conUbic.Select(p => p.IdMunicipio),
+            optimizar: true,
+            desde: (lat, lng));
+
+        if (optimizada is null) return;
+
+        var porId = conUbic.ToDictionary(p => p.IdMunicipio);
+        var reordenadas = new List<ParadaMapa>();
+        foreach (var t in optimizada.Tramos)
+        {
+            if (porId.TryGetValue(t.IdMunicipio, out var parada))
+                reordenadas.Add(parada);
+        }
+
+        if (reordenadas.Count > 0)
+        {
+            paradasAcopladas = reordenadas;
+            acoplarDesdeMiUbicacion = true;
+            trazado = optimizada;
+            var primera = reordenadas[0];
+            var tramoPrimero = optimizada.Tramos.FirstOrDefault(t => t.IdMunicipio == primera.IdMunicipio);
+            mensajeUbicacion = tramoPrimero?.KmDesdeAnterior is int km
+                ? $"Ruta acoplada desde tu ubicación: primera parada en {primera.Nombre} (~{km} km · {Duracion(tramoPrimero.MinutosDesdeAnterior ?? 0)})."
+                : $"Ruta acoplada desde tu ubicación hacia {primera.Nombre}.";
+        }
+    }
+
+    private async Task AlternarGpsEnVivoAsync()
+    {
+        if (gpsEnVivo)
+        {
+            await DetenerTodoSeguimientoAsync();
+            return;
+        }
+
+        await DetenerTodoSeguimientoAsync();
+        try { await JS.InvokeVoidAsync("condorNotif.pedirPermiso"); } catch { }
+        _selfRef ??= DotNetObjectReference.Create(this);
+        var ok = await JS.InvokeAsync<bool>("mapaViaje.iniciarSeguimiento", idMapa, _selfRef, nameof(AlActualizarPosicionGps));
+        if (!ok)
+        {
+            ubicacionConError = true;
+            mensajeUbicacion = "Tu navegador no permite seguimiento GPS en vivo.";
+            return;
+        }
+        gpsEnVivo = true;
+        ubicacionConError = false;
+        mensajeUbicacion = "Guía GPS activa: acoplando recorrido desde tu ubicación actual...";
+    }
+
+    private async Task AlternarSimulacionAsync()
+    {
+        if (simulando)
+        {
+            await DetenerTodoSeguimientoAsync();
+            return;
+        }
+
+        await DetenerTodoSeguimientoAsync();
+        try { await JS.InvokeVoidAsync("condorNotif.pedirPermiso"); } catch { }
+        _selfRef ??= DotNetObjectReference.Create(this);
+
+        var puntos = ConUbicacion.Select(p => new { lat = p.Latitud!.Value, lng = p.Longitud!.Value }).ToArray();
+        var geometria = HayCarreteraReal && trazado!.Geometria.Count > 1 ? trazado.Geometria : null;
+        var ok = await JS.InvokeAsync<bool>("mapaViaje.iniciarSimulacion", idMapa, puntos, _selfRef, nameof(AlActualizarPosicionGps), geometria);
+        if (ok)
+        {
+            simulando = true;
+            ubicacionConError = false;
+            mensajeUbicacion = "Simulando recorrido en ruta con Cóndor Guía…";
+        }
+    }
+
+    private async Task DetenerTodoSeguimientoAsync()
+    {
+        gpsEnVivo = false;
+        simulando = false;
+        try { await JS.InvokeVoidAsync("mapaViaje.detenerSeguimiento", idMapa); } catch { }
+    }
+
+    [JSInvokable]
+    public async Task AlActualizarPosicionGps(double lat, double lng, double? heading)
+    {
+        miUbicacion = (lat, lng);
+        if (!simulando && !acoplarDesdeMiUbicacion && !AlUbicarme.HasDelegate)
+        {
+            await AcoplarRutaDesdeUbicacionAsync(lat, lng);
+        }
+        if (!simulando && (DateTime.UtcNow - _ultimaConsultaGuia).TotalSeconds < 4) return;
+        _ultimaConsultaGuia = DateTime.UtcNow;
+
+        await ProcesarPosicionGuiaAsync(lat, lng, heading);
+        await InvokeAsync(StateHasChanged);
+    }
+
+    [JSInvokable]
+    public void SimulacionFinalizada()
+    {
+        simulando = false;
+        mensajeUbicacion = "Recorrido simulado finalizado.";
+        _ = InvokeAsync(StateHasChanged);
+    }
+
+    private async Task ProcesarPosicionGuiaAsync(double lat, double lng, double? heading)
+    {
+        GuiaState.ActualizarUbicacion(lat, lng, heading, IdItinerario);
+
+        var res = await Asistente.ConsultarGuiaRutaAsync(new GuiaEnRutaRequestClient
+        {
+            Latitud = lat,
+            Longitud = lng,
+            RumboGrados = heading,
+            IdItinerario = IdItinerario,
+            IdsMunicipiosRuta = ConUbicacion.Select(p => p.IdMunicipio).Distinct().ToList(),
+            RadioKm = 20.0
+        });
+
+        if (res is null) return;
+        guiaActual = res;
+
+        if (res.MunicipioPrincipal is MunicipioCercanoGuiaClient mun)
+        {
+            GuiaState.ActualizarUbicacion(lat, lng, heading, IdItinerario, mun.Nombre);
+
+            if (ultimoMunicipioAnunciado != mun.IdMunicipio)
+            {
+                ultimoMunicipioAnunciado = mun.IdMunicipio;
+                GuiaState.PublicarAvisoGuia(mun.MensajeVoz, mun.IdMunicipio, mun.Nombre, mun.UrlLugares);
+            }
+
+            if (res.AlertaProximidad500m && municipiosNotificados500m.Add(mun.IdMunicipio))
+            {
+                var distTxt = FormatearDistancia(mun.DistanciaMetros);
+                var titulo = $"Próxima parada: {mun.Nombre}";
+                var cuerpo = $"A {distTxt} se encuentra {mun.Nombre}. Haz clic para ver sus lugares turísticos.";
+                try { await JS.InvokeVoidAsync("condorNotif.mostrar", titulo, cuerpo, mun.UrlLugares); } catch { }
+                _ = Asistente.NotificarProximidadAsync(mun.IdMunicipio, mun.DistanciaMetros, IdItinerario, enviarCorreoSiAplica: true);
+            }
+        }
+    }
+
+    private static string FormatearDistancia(int metros) =>
+        metros >= 1000 ? $"{metros / 1000.0:0.1} km" : $"{Math.Max(10, metros)} m";
+
+    /// <summary>Distancia en línea recta (Haversine), en km.</summary>
+    private static double DistanciaKm(double lat1, double lng1, double lat2, double lng2)
+    {
+        static double Rad(double g) => g * Math.PI / 180;
+        var h = Math.Pow(Math.Sin(Rad(lat2 - lat1) / 2), 2)
+              + Math.Cos(Rad(lat1)) * Math.Cos(Rad(lat2)) * Math.Pow(Math.Sin(Rad(lng2 - lng1) / 2), 2);
+        return 2 * 6371 * Math.Asin(Math.Sqrt(h));
+    }
+
+    private static string Duracion(int minutos) =>
+        minutos < 60 ? $"{minutos} min" : $"{minutos / 60} h {minutos % 60:00} min";
+
+    private static bool EsClasePhosphor(string? icono) =>
+        !string.IsNullOrWhiteSpace(icono) && icono.TrimStart().StartsWith("ph", StringComparison.OrdinalIgnoreCase);
+
+    public async ValueTask DisposeAsync()
+    {
+        try { await JS.InvokeVoidAsync("mapaViaje.destruir", idMapa); }
+        catch (Exception ex) when (ex is JSException or JSDisconnectedException or TaskCanceledException) { }
+        _selfRef?.Dispose();
+    }
+}
